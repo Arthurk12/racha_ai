@@ -1,63 +1,51 @@
 import { NextResponse } from 'next/server'
+import { timingSafeEqual } from 'crypto'
 import { prisma } from '@/lib/prisma'
 
 export const dynamic = 'force-dynamic'
 
-export async function GET(request: Request) {
-  try {
-    console.log('Starting Cleanup Cron Job...')
+// A Vercel Cron envia "Authorization: Bearer <CRON_SECRET>" quando a variável CRON_SECRET existe no projeto
+function isAuthorized(request: Request) {
+  const secret = process.env.CRON_SECRET
+  if (!secret) return false
+  const expected = Buffer.from(`Bearer ${secret}`)
+  const received = Buffer.from(request.headers.get('authorization') ?? '')
+  return expected.length === received.length && timingSafeEqual(expected, received)
+}
 
-    // Define "inactive" as groups not updated in the last 30 days
+export async function GET(request: Request) {
+  if (!isAuthorized(request)) {
+    console.warn('Cron: chamada sem autorização recusada')
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+  }
+
+  try {
+    // Grupos sem atualização há mais de 30 dias
     const expirationDate = new Date()
     expirationDate.setDate(expirationDate.getDate() - 30)
 
-    // 1. Find IDs of old groups
     const oldGroups = await prisma.group.findMany({
-        where: {
-            updatedAt: { lt: expirationDate }
-        },
-        select: { id: true }
+      where: { updatedAt: { lt: expirationDate } },
+      select: { id: true },
     })
-
     const ids = oldGroups.map(g => g.id)
 
     if (ids.length === 0) {
-        return NextResponse.json({ message: 'No old groups found', deleted: 0 })
+      return NextResponse.json({ success: true, deletedGroups: 0 })
     }
 
-    // 2. Delete all related data in correct order inside a transaction to avoid FK violations.
-    // ExpenseParticipant must be deleted before Expense and User, since it holds
-    // FK references to both. Relying solely on DB-level cascades is unsafe if the
-    // constraint was not applied in the production migration.
+    // Ordem explícita dentro de uma transação para não depender do cascade do banco
     await prisma.$transaction([
-        prisma.expenseParticipant.deleteMany({
-            where: { expense: { groupId: { in: ids } } }
-        }),
-        prisma.expense.deleteMany({
-            where: { groupId: { in: ids } }
-        }),
-        prisma.user.deleteMany({
-            where: { groupId: { in: ids } }
-        }),
-        prisma.group.deleteMany({
-            where: { id: { in: ids } }
-        }),
+      prisma.expenseParticipant.deleteMany({ where: { expense: { groupId: { in: ids } } } }),
+      prisma.expense.deleteMany({ where: { groupId: { in: ids } } }),
+      prisma.user.deleteMany({ where: { groupId: { in: ids } } }),
+      prisma.group.deleteMany({ where: { id: { in: ids } } }),
     ])
 
-    console.log(`Cleanup complete. Deleted ${ids.length} groups.`)
-
-    return NextResponse.json({
-        success: true,
-        deletedGroups: ids.length,
-        deletedIds: ids
-    })
+    console.log(`Cron: ${ids.length} grupos inativos removidos`)
+    return NextResponse.json({ success: true, deletedGroups: ids.length })
   } catch (error) {
-    console.error('Cleanup Error:', error)
-    return NextResponse.json({
-        success: false,
-        error: 'Internal Server Error',
-        detail: error instanceof Error ? error.message : String(error)
-    }, { status: 500 })
+    console.error('Cron: erro na limpeza', error)
+    return NextResponse.json({ success: false, error: 'Internal Server Error' }, { status: 500 })
   }
 }
-

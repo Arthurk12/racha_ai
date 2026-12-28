@@ -27,9 +27,10 @@ interface BalanceSummaryProps {
   expenses: Expense[]
   currentUserId: string | null
   onConfirm: (message: string, action: () => void) => void
+  onShowToast?: (message: string, type?: 'success' | 'error' | 'info') => void
 }
 
-export default function BalanceSummary({ users, expenses, currentUserId, onConfirm }: BalanceSummaryProps) {
+export default function BalanceSummary({ users, expenses, currentUserId, onConfirm, onShowToast }: BalanceSummaryProps) {
   const [expandedUserId, setExpandedUserId] = useState<string | null>(null)
   const [expandedSuggestionIndex, setExpandedSuggestionIndex] = useState<number | null>(null)
   const [showSuggestions, setShowSuggestions] = useState(false)
@@ -44,7 +45,8 @@ export default function BalanceSummary({ users, expenses, currentUserId, onConfi
       */
       onConfirm(`Confirmar o pagamento de ${amount.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })}?`, () => {
           startTransition(async () => {
-              await settleDebt(groupId, debtorId, creditorId, amount)
+              const result = await settleDebt(groupId, debtorId, creditorId, amount)
+              if ('error' in result) onShowToast?.(result.error, 'error')
           })
       })
   }

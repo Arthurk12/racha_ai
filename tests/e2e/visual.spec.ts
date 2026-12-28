@@ -129,8 +129,11 @@ test.describe('Visual Regression - Basic Functionalities', () => {
             await userRow.getByRole('button', { name: 'Resetar PIN' }).click();
             await page.getByRole('button', { name: 'Confirmar' }).click();
             
-            // Verify toast
-            await expect(page.getByText('PIN resetado para 0000')).toBeVisible();
+            // Admin vê o PIN temporário aleatório num modal
+            await expect(page.getByRole('dialog', { name: 'PIN temporário' })).toBeVisible();
+            const tempPin = (await page.locator('p.font-mono.text-4xl').innerText()).trim();
+            expect(tempPin).toMatch(/^\d{4}$/);
+            await page.getByRole('button', { name: 'Entendi' }).click();
 
             // User B logs out
             // Using title locator for logout button
@@ -152,13 +155,12 @@ test.describe('Visual Regression - Basic Functionalities', () => {
             // Click option
             await pageB.getByText('User B', { exact: true }).click();
             
-            // Fill PIN 0000
-            await pageB.fill('input[placeholder="Seu PIN (4 dígitos)"]', '0000');
+            // Entra com o PIN temporário
+            await pageB.fill('input[placeholder="Seu PIN (4 dígitos)"]', tempPin);
             await pageB.press('input[placeholder="Seu PIN (4 dígitos)"]', 'Enter');
             
             // Check Warning Overlay
-            await expect(pageB.getByText('Sua conta está usando o PIN padrão')).toBeVisible();
-            await expect(pageB.getByText('0000')).toBeVisible();
+            await expect(pageB.getByText('Troque sua Senha')).toBeVisible();
             
             // Change PIN
             // "Alterar PIN" button in header (might be obscured by overlay visually but clickable in DOM if overlay allows pointer-events on children? No, overlay is fixed.)
@@ -179,7 +181,7 @@ test.describe('Visual Regression - Basic Functionalities', () => {
             await pageB.click('button:has-text("Salvar")');
             
             // Verify Overlay Gone
-            await expect(pageB.getByText('Sua conta está usando o PIN padrão')).not.toBeVisible();
+            await expect(pageB.getByText('Troque sua Senha')).not.toBeVisible();
             await expect(pageB.locator('input[placeholder="Novo PIN (4 dígitos)"]')).not.toBeVisible();
             
             // Toast success

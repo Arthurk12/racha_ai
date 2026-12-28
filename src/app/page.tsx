@@ -1,10 +1,18 @@
 'use client'
 
 import { createGroup } from './actions'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 
 export default function Home() {
+  return (
+    <Suspense fallback={<div className="min-h-screen bg-slate-900" />}>
+      <HomeContent />
+    </Suspense>
+  )
+}
+
+function HomeContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const [showExitModal, setShowExitModal] = useState(false)
@@ -34,8 +42,8 @@ export default function Home() {
     e.preventDefault()
     setIsPending(true)
     
-    if (formData.adminPin.length < 4) {
-      showToast('PIN deve ter 4 dígitos')
+    if (!/^\d{4}$/.test(formData.adminPin)) {
+      showToast('PIN deve ter 4 dígitos numéricos')
       setIsPending(false)
       return
     }
@@ -43,12 +51,11 @@ export default function Home() {
     try {
       const result = await createGroup(formData.groupName, formData.adminName, formData.adminPin)
       
-      if (result) {
-        localStorage.setItem(`racha_ai_user_${result.groupId}`, result.adminId)
+      if ('success' in result) {
         router.push(`/group/${result.groupId}?created=true`)
       } else {
         setIsPending(false)
-        showToast('Erro ao criar grupo: Tente novamente.')
+        showToast(result.error)
       }
     } catch (error) {
       console.error(error)
@@ -119,6 +126,7 @@ export default function Home() {
             <input
               type="text"
               id="groupName"
+              maxLength={60}
               value={formData.groupName}
               onChange={(e) => setFormData({...formData, groupName: e.target.value})}
               placeholder="Ex: Churrasco de Domingo"
@@ -137,6 +145,7 @@ export default function Home() {
                 <input
                   type="text"
                   id="adminName"
+                  maxLength={40}
                   value={formData.adminName}
                   onChange={(e) => setFormData({...formData, adminName: e.target.value})}
                   placeholder="Ex: João Silva"
@@ -154,7 +163,7 @@ export default function Home() {
                   value={formData.adminPin}
                   onChange={(e) => setFormData({...formData, adminPin: e.target.value})}
                   placeholder="****"
-                  maxLength={4}
+                  maxLength={4} inputMode="numeric" pattern="[0-9]*"
                   required
                   className="w-full px-3 py-2 bg-slate-700 border border-slate-600 rounded-md focus:outline-none focus:ring-2 focus:ring-green-400 text-white placeholder-slate-400 tracking-widest"
                 />

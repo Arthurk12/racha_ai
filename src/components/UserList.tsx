@@ -52,7 +52,7 @@ export default function UserList({ users, removeUser, isAdmin, onResetPin, onTog
                 * <strong>FINALIZAR:</strong> Sinalize que você já lançou todas suas despesas.
                 </span>
                 <span className="text-xs text-amber-500 leading-tight">
-                * <strong>Resetar PIN:</strong> O admin pode resetar o PIN de alguém para 0000.
+                * <strong>Resetar PIN:</strong> O admin pode gerar um PIN temporário para quem esqueceu.
                 </span>
             </div>
         )}
@@ -122,7 +122,7 @@ export default function UserList({ users, removeUser, isAdmin, onResetPin, onTog
                     )}
                   </button>
                   <div className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-48 bg-slate-800 text-slate-200 text-xs rounded p-2 border border-slate-600 shadow-xl opacity-0 group-hover/tooltip:opacity-100 pointer-events-none transition-opacity z-10 hidden md:block">
-                    Restaura o PIN deste usuário para &quot;0000&quot; caso ele tenha esquecido.
+                    Gera um PIN temporário para este usuário caso ele tenha esquecido.
                   </div>
                    {/* Mobile helper below button visible on click/active or just static text if easier, but requested mechanism working on mobile. 
                        Simple approach: Alert confiramtion already exists in parent component. 

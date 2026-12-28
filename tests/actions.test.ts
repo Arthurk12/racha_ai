@@ -1,335 +1,458 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { 
-  createGroup, addUser, checkUpdates, resetUserPin, updateUserPin, 
-  deleteGroup, removeUser, verifyUser, addExpense, removeExpense, 
-  updateExpense, toggleUserFinishedState, settleDebt 
+import {
+  createGroup, addUser, checkUpdates, resetUserPin, updateUserPin,
+  deleteGroup, removeUser, verifyUser, addExpense, removeExpense,
+  updateExpense, toggleUserFinishedState, settleDebt, logout,
 } from '@/app/actions'
 import { prisma } from '@/lib/prisma'
+import { createSession, destroySession, getCurrentMember } from '@/lib/session'
+import { rateLimit } from '@/lib/rateLimit'
 import bcrypt from 'bcryptjs'
 
-// Mock Prisma
 vi.mock('@/lib/prisma', () => ({
   prisma: {
-    group: {
-      findUnique: vi.fn(),
-      create: vi.fn(),
-      update: vi.fn(),
-      delete: vi.fn(),
-    },
+    group: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), delete: vi.fn() },
     user: {
-      findMany: vi.fn(),
-      findUnique: vi.fn(),
-      create: vi.fn(),
-      update: vi.fn(),
-      delete: vi.fn(),
-      deleteMany: vi.fn(),
+      findMany: vi.fn(), findUnique: vi.fn(), create: vi.fn(),
+      update: vi.fn(), delete: vi.fn(), deleteMany: vi.fn(),
     },
     expense: {
-        create: vi.fn(),
-        delete: vi.fn(),
-        findUnique: vi.fn(),
-        update: vi.fn(),
-        deleteMany: vi.fn()
-    }
-  }
+      create: vi.fn(), delete: vi.fn(), findUnique: vi.fn(), update: vi.fn(),
+      deleteMany: vi.fn(), count: vi.fn(),
+    },
+    expenseParticipant: { deleteMany: vi.fn(), count: vi.fn() },
+    $transaction: vi.fn(async (ops: unknown[]) => ops),
+  },
 }))
 
-// Mock bcrypt
+vi.mock('@/lib/session', () => ({
+  getCurrentMember: vi.fn(),
+  createSession: vi.fn(),
+  destroySession: vi.fn(),
+}))
+
+vi.mock('@/lib/rateLimit', () => ({ rateLimit: vi.fn().mockResolvedValue(true) }))
+
 vi.mock('bcryptjs', () => ({
-  default: {
-    hash: vi.fn().mockResolvedValue('hashed_pin'),
-    compare: vi.fn(),
-  }
+  default: { hash: vi.fn().mockResolvedValue('$2a$10$hashed'), compare: vi.fn() },
 }))
 
-// Mock revalidatePath
-vi.mock('next/cache', () => ({
-  revalidatePath: vi.fn(),
-}))
+vi.mock('next/cache', () => ({ revalidatePath: vi.fn() }))
+
+const GROUP = 'AAAA-BBBB-CCCC'
+const OTHER_GROUP = 'ZZZZ-YYYY-XXXX'
+
+const member = (overrides: Record<string, unknown> = {}) => ({
+  id: 'u1', name: 'Ana', pin: '$2a$10$hashed', isAdmin: false, hasFinishedAdding: false,
+  groupId: GROUP, mustChangePin: false, failedPinAttempts: 0, pinLockedUntil: null, sessionVersion: 0,
+  ...overrides,
+})
+const admin = (overrides: Record<string, unknown> = {}) => member({ id: 'admin', name: 'Admin', isAdmin: true, ...overrides })
+
+const asMember = (user: ReturnType<typeof member> | null) =>
+  vi.mocked(getCurrentMember).mockResolvedValue(user as any)
+
+const expenseForm = (data: Partial<{ description: string; amount: string; date: string; paidBy: string; participants: string[] }> = {}) => {
+  const fd = new FormData()
+  fd.append('description', data.description ?? 'Pizza')
+  fd.append('amount', data.amount ?? '90')
+  fd.append('date', data.date ?? '2026-12-20')
+  if (data.paidBy) fd.append('paidBy', data.paidBy)
+  ;(data.participants ?? ['u1', 'u2']).forEach(p => fd.append('participants', p))
+  return fd
+}
+
+const isError = (r: unknown) => !!r && typeof r === 'object' && 'error' in r
 
 describe('Server Actions', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.mocked(rateLimit).mockResolvedValue(true)
+    vi.mocked(prisma.user.findMany).mockResolvedValue([{ id: 'u1' }, { id: 'u2' }, { id: 'admin' }] as any)
   })
 
-  // --- Group Helpers ---
   describe('checkUpdates', () => {
-      it('should return timestamp', async () => {
-          const now = new Date()
-          vi.mocked(prisma.group.findUnique).mockResolvedValue({ updatedAt: now } as any)
-          const result = await checkUpdates('g1')
-          expect(result).toBe(now.getTime())
-      })
-      it('should return 0 if group not found', async () => {
-        vi.mocked(prisma.group.findUnique).mockResolvedValue(null)
-        const result = await checkUpdates('g1')
-        expect(result).toBe(0)
+    it('retorna 0 para quem não é membro', async () => {
+      asMember(null)
+      expect(await checkUpdates(GROUP)).toBe(0)
+      expect(prisma.group.findUnique).not.toHaveBeenCalled()
+    })
+
+    it('retorna o timestamp para membros', async () => {
+      asMember(member())
+      const now = new Date()
+      vi.mocked(prisma.group.findUnique).mockResolvedValue({ updatedAt: now } as any)
+      expect(await checkUpdates(GROUP)).toBe(now.getTime())
     })
   })
 
   describe('createGroup', () => {
-    it('should create a group successfully', async () => {
+    it('cria o grupo com id criptográfico e abre sessão do admin', async () => {
       vi.mocked(prisma.group.findUnique).mockResolvedValue(null)
-      vi.mocked(prisma.group.create).mockResolvedValue({ 
-        id: '1234-5678', 
-        name: 'Test Group', 
-        users: [{ id: 'user-1', name: 'Admin', pin: 'hashed_pin', isAdmin: true }] 
-      } as any)
+      vi.mocked(prisma.group.create).mockImplementation((async (args: any) => ({
+        id: args.data.id, users: [{ id: 'admin', sessionVersion: 0 }],
+      })) as any)
 
-      const result = await createGroup('Test Group', 'Admin', '1234')
+      const result = await createGroup('Churras', 'Admin', '1234')
 
-      expect(result).toEqual({ groupId: '1234-5678', adminId: 'user-1' })
-      expect(prisma.group.create).toHaveBeenCalled()
-      expect(bcrypt.hash).toHaveBeenCalledWith('1234', 10)
+      expect(result).toMatchObject({ success: true })
+      const groupId = (result as any).groupId as string
+      expect(groupId).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/)
+      expect(createSession).toHaveBeenCalledWith(groupId, 'admin', 0)
     })
 
-    it('should retry if generated ID exists', async () => {
-      vi.mocked(prisma.group.findUnique)
-        .mockResolvedValueOnce({ id: 'COLLISION' } as any)
-        .mockResolvedValue(null)
-
-      vi.mocked(prisma.group.create).mockResolvedValue({ 
-        id: 'NEW-ID', 
-        users: [{ id: 'u1' }] 
-      } as any)
-
-      await createGroup('G', 'A', '1')
-      expect(prisma.group.findUnique).toHaveBeenCalledTimes(2)
+    it('rejeita PIN não numérico', async () => {
+      expect(isError(await createGroup('Churras', 'Admin', 'abcd'))).toBe(true)
+      expect(prisma.group.create).not.toHaveBeenCalled()
     })
 
-    it('should throw error if ID generation fails repeatedly', async () => {
-         vi.mocked(prisma.group.findUnique).mockResolvedValue({ id: 'COLLISION' } as any)
-         await expect(createGroup('G', 'A', '1')).rejects.toThrow('Não foi possível gerar um ID único')
+    it('rejeita nome de grupo longo demais', async () => {
+      expect(isError(await createGroup('x'.repeat(61), 'Admin', '1234'))).toBe(true)
     })
 
-    it('should return null if missing params', async () => {
-        const result = await createGroup('', '', '')
-        expect(result).toBeNull()
-    })
-
-    it('should catch and rethrow error during group creation', async () => {
-      vi.mocked(prisma.group.findUnique).mockResolvedValue(null)
-      const error = new Error('DB Error')
-      vi.mocked(prisma.group.create).mockRejectedValue(error)
-      
-      const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-
-      await expect(createGroup('FailGroup', 'Admin', '1234')).rejects.toThrow('DB Error')
-      expect(consoleSpy).toHaveBeenCalledWith('Erro detalhado ao criar grupo:', error)
-      
-      consoleSpy.mockRestore()
+    it('respeita o limite de taxa', async () => {
+      vi.mocked(rateLimit).mockResolvedValue(false)
+      expect(isError(await createGroup('Churras', 'Admin', '1234'))).toBe(true)
+      expect(prisma.group.create).not.toHaveBeenCalled()
     })
   })
 
   describe('addUser', () => {
-    it('should add a user successfully', async () => {
-      vi.mocked(prisma.user.findMany).mockResolvedValue([]) 
-      vi.mocked(prisma.user.create).mockResolvedValue({ id: 'new-user' } as any)
+    const form = (name: string, pin: string) => {
+      const fd = new FormData(); fd.append('name', name); fd.append('pin', pin); return fd
+    }
 
-      const formData = new FormData()
-      formData.append('name', 'Alice')
-      formData.append('pin', '1234')
+    it('cria o usuário e abre sessão', async () => {
+      vi.mocked(prisma.group.findUnique).mockResolvedValue({ id: GROUP } as any)
+      vi.mocked(prisma.user.findMany).mockResolvedValue([{ name: 'Ana' }] as any)
+      vi.mocked(prisma.user.create).mockResolvedValue(member({ id: 'new' }) as any)
 
-      await addUser('group-1', formData)
+      const result = await addUser(GROUP, form('Bia', '4321'))
 
-      expect(prisma.user.create).toHaveBeenCalled()
+      expect(result).toEqual({ success: true, user: { id: 'new' } })
+      expect(createSession).toHaveBeenCalledWith(GROUP, 'new', 0)
     })
 
-    it('should return error if name exists', async () => {
-      vi.mocked(prisma.user.findMany).mockResolvedValue([
-        { name: 'Bob', id: 'existing' }
-      ] as any)
-
-      const formData = new FormData()
-      formData.append('name', 'bob') 
-      formData.append('pin', '1234')
-
-      const result = await addUser('group-1', formData)
-      expect(result).toEqual({ error: 'Já existe alguém com esse nome no grupo.' })
+    it('bloqueia nome duplicado (sem diferenciar maiúsculas)', async () => {
+      vi.mocked(prisma.group.findUnique).mockResolvedValue({ id: GROUP } as any)
+      vi.mocked(prisma.user.findMany).mockResolvedValue([{ name: 'Ana' }] as any)
+      expect(isError(await addUser(GROUP, form('ana', '1234')))).toBe(true)
     })
 
-    it('should return error if invalid data', async () => {
-        const result = await addUser('g1', new FormData())
-        expect(result).toEqual({ error: 'Dados inválidos' })
-    })
-  })
-
-  describe('User Management', () => {
-      it('resetUserPin: should update pin if admin', async () => {
-          vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'admin', isAdmin: true } as any)
-          const result = await resetUserPin('g1', 'target', 'admin')
-          expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({
-              where: { id: 'target' },
-              data: { pin: 'hashed_pin' }
-          }))
-          expect(result).toEqual({ success: true })
-      })
-
-      it('resetUserPin: should deny if not admin', async () => {
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'user', isAdmin: false } as any)
-        const result = await resetUserPin('g1', 'target', 'user')
-        expect(result).toHaveProperty('error')
-      })
-
-      it('updateUserPin: should update pin', async () => {
-          const result = await updateUserPin('g1', 'u1', '1234')
-          expect(prisma.user.update).toHaveBeenCalled()
-          expect(result).toEqual({ success: true })
-      })
-
-      it('updateUserPin: should fail short pin', async () => {
-        const result = await updateUserPin('g1', 'u1', '123')
-        expect(result).toHaveProperty('error')
-      })
-
-      it('removeUser: should remove self', async () => {
-          vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'u1', isAdmin: false } as any)
-          const result = await removeUser('g1', 'u1', 'u1')
-          expect(prisma.user.delete).toHaveBeenCalled()
-          expect(result).toEqual({ success: true })
-      })
-
-      it('removeUser: should allow admin to remove others', async () => {
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'admin', isAdmin: true } as any)
-        const result = await removeUser('g1', 'u2', 'admin')
-        expect(prisma.user.delete).toHaveBeenCalled()
-    })
-
-    it('removeUser: should deny non-admin removing others', async () => {
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'u1', isAdmin: false } as any)
-        const result = await removeUser('g1', 'u2', 'u1')
-        expect(result).toHaveProperty('error')
+    it('recusa grupo inexistente', async () => {
+      vi.mocked(prisma.group.findUnique).mockResolvedValue(null)
+      expect(isError(await addUser(GROUP, form('Bia', '1234')))).toBe(true)
     })
   })
 
   describe('verifyUser', () => {
-      it('should verify with bcrypt', async () => {
-          vi.mocked(prisma.user.findUnique).mockResolvedValue({ pin: 'hashed' } as any)
-          vi.mocked(bcrypt.compare).mockImplementation(async () => true)
-          const result = await verifyUser('u1', '1234')
-          expect(result).toBe(true)
-      })
+    it('abre sessão com PIN correto e zera tentativas', async () => {
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ failedPinAttempts: 2 }) as any)
+      vi.mocked(bcrypt.compare).mockResolvedValue(true as never)
 
-      it('should fallback to plain text and migrate', async () => {
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ pin: '1234', id: 'u1' } as any)
-        vi.mocked(bcrypt.compare).mockImplementation(async () => false)
-        const result = await verifyUser('u1', '1234')
-        expect(result).toBe(true)
-        expect(prisma.user.update).toHaveBeenCalled() // Migration happened
+      expect(await verifyUser(GROUP, 'u1', '1234')).toEqual({ success: true })
+      expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ failedPinAttempts: 0, pinLockedUntil: null }),
+      }))
+      expect(createSession).toHaveBeenCalledWith(GROUP, 'u1', 0)
     })
 
-    it('should return false if wrong pin', async () => {
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ pin: 'hashed' } as any)
-        vi.mocked(bcrypt.compare).mockImplementation(async () => false)
-        const result = await verifyUser('u1', 'wrong')
-        expect(result).toBe(false)
+    it('recusa usuário de outro grupo', async () => {
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ groupId: OTHER_GROUP }) as any)
+      expect(isError(await verifyUser(GROUP, 'u1', '1234'))).toBe(true)
+      expect(createSession).not.toHaveBeenCalled()
+    })
+
+    it('conta tentativa errada', async () => {
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member() as any)
+      vi.mocked(bcrypt.compare).mockResolvedValue(false as never)
+      vi.mocked(prisma.user.update).mockResolvedValue(member({ failedPinAttempts: 1 }) as any)
+
+      expect(await verifyUser(GROUP, 'u1', '0000')).toEqual({ error: 'PIN incorreto' })
+      expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { failedPinAttempts: { increment: 1 } } })
+    })
+
+    it('bloqueia após 5 tentativas erradas', async () => {
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ failedPinAttempts: 4 }) as any)
+      vi.mocked(bcrypt.compare).mockResolvedValue(false as never)
+      vi.mocked(prisma.user.update).mockResolvedValue(member({ failedPinAttempts: 5 }) as any)
+
+      const result = await verifyUser(GROUP, 'u1', '0000')
+
+      expect((result as any).error).toMatch(/Tente de novo em 15 min/)
+      expect(prisma.user.update).toHaveBeenLastCalledWith(expect.objectContaining({
+        data: { pinLockedUntil: expect.any(Date) },
+      }))
+    })
+
+    it('não testa o PIN enquanto bloqueado', async () => {
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(
+        member({ pinLockedUntil: new Date(Date.now() + 10 * 60_000) }) as any,
+      )
+      expect(isError(await verifyUser(GROUP, 'u1', '1234'))).toBe(true)
+      expect(bcrypt.compare).not.toHaveBeenCalled()
+      expect(createSession).not.toHaveBeenCalled()
+    })
+
+    it('migra PIN legado em texto puro para hash', async () => {
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ pin: '1234' }) as any)
+      expect(await verifyUser(GROUP, 'u1', '1234')).toEqual({ success: true })
+      expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({
+        data: expect.objectContaining({ pin: '$2a$10$hashed' }),
+      }))
     })
   })
 
-  describe('Expenses', () => {
-      it('addExpense: should create expense', async () => {
-          const fd = new FormData()
-          fd.append('description', 'Test')
-          fd.append('amount', '100')
-          fd.append('paidBy', 'u1')
-          fd.append('participants', 'u1')
-          fd.append('participants', 'u2')
-
-          await addExpense('g1', fd)
-          expect(prisma.expense.create).toHaveBeenCalled()
-          expect(prisma.group.update).toHaveBeenCalled()
-      })
-
-      it('addExpense: should ignore invalid', async () => {
-          await addExpense('g1', new FormData())
-          expect(prisma.expense.create).not.toHaveBeenCalled()
-      })
-
-      it('removeExpense: should delete', async () => {
-          await removeExpense('g1', 'e1')
-          expect(prisma.expense.delete).toHaveBeenCalledWith({ where: { id: 'e1' }})
-      })
-
-      it('updateExpense: should update if owner', async () => {
-        vi.mocked(prisma.expense.findUnique).mockResolvedValue({ paidById: 'u1' } as any)
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'u1', isAdmin: false } as any)
-        
-        const fd = new FormData()
-        fd.append('description', 'Upd')
-        fd.append('amount', '50')
-        fd.append('date', '2023-01-01')
-        fd.append('participants', 'u2')
-
-        const result = await updateExpense('g1', 'e1', fd, 'u1')
-        expect(prisma.expense.update).toHaveBeenCalled()
-        expect(result).toEqual({ success: true })
-      })
-
-      it('updateExpense: should update if admin', async () => {
-        vi.mocked(prisma.expense.findUnique).mockResolvedValue({ paidById: 'u2' } as any)
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'admin', isAdmin: true } as any)
-        
-        const fd = new FormData()
-        fd.append('description', 'Upd')
-        fd.append('amount', '50')
-        fd.append('date', '2023-01-01')
-        fd.append('participants', 'u2')
-
-        const result = await updateExpense('g1', 'e1', fd, 'admin')
-        expect(result).toEqual({ success: true })
-      })
-
-      it('updateExpense: should deny non-owner non-admin', async () => {
-        vi.mocked(prisma.expense.findUnique).mockResolvedValue({ paidById: 'u2' } as any)
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'u1', isAdmin: false } as any)
-        
-        const fd = new FormData()
-        fd.append('description', 'Upd')
-        fd.append('amount', '50')
-        fd.append('date', '2023-01-01')
-        fd.append('participants', 'u2')
-
-        const result = await updateExpense('g1', 'e1', fd, 'u1')
-        expect(result).toHaveProperty('error')
-      })
+  describe('logout', () => {
+    it('apaga o cookie de sessão', async () => {
+      await logout(GROUP)
+      expect(destroySession).toHaveBeenCalledWith(GROUP)
+    })
   })
 
-  describe('Other Actions', () => {
-      it('toggleUserFinishedState: should toggle', async () => {
-          vi.mocked(prisma.user.findUnique).mockResolvedValue({ id: 'u1', hasFinishedAdding: false } as any)
-          await toggleUserFinishedState('g1', 'u1')
-          expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({
-              data: { hasFinishedAdding: true }
-          }))
+  describe('resetUserPin', () => {
+    it('exige sessão', async () => {
+      asMember(null)
+      expect(isError(await resetUserPin(GROUP, 'u2'))).toBe(true)
+    })
+
+    it('recusa quem não é admin', async () => {
+      asMember(member())
+      expect(isError(await resetUserPin(GROUP, 'u2'))).toBe(true)
+      expect(prisma.user.update).not.toHaveBeenCalled()
+    })
+
+    it('recusa alvo de outro grupo (admin de um grupo não mexe em outro)', async () => {
+      asMember(admin())
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ id: 'u2', groupId: OTHER_GROUP }) as any)
+      expect(isError(await resetUserPin(GROUP, 'u2'))).toBe(true)
+      expect(prisma.user.update).not.toHaveBeenCalled()
+    })
+
+    it('gera PIN temporário aleatório e derruba as sessões do alvo', async () => {
+      asMember(admin())
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ id: 'u2' }) as any)
+
+      const result = await resetUserPin(GROUP, 'u2')
+
+      expect((result as any).tempPin).toMatch(/^\d{4}$/)
+      expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'u2' },
+        data: expect.objectContaining({ mustChangePin: true, sessionVersion: { increment: 1 } }),
+      }))
+    })
+  })
+
+  describe('updateUserPin', () => {
+    it('troca o PIN de quem está logado e renova a sessão', async () => {
+      asMember(member())
+      vi.mocked(prisma.user.update).mockResolvedValue(member({ sessionVersion: 1 }) as any)
+
+      expect(await updateUserPin(GROUP, '9876')).toEqual({ success: true })
+      expect(prisma.user.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'u1' },
+        data: expect.objectContaining({ mustChangePin: false }),
+      }))
+      expect(createSession).toHaveBeenCalledWith(GROUP, 'u1', 1)
+    })
+
+    it('rejeita PIN inválido', async () => {
+      asMember(member())
+      expect(isError(await updateUserPin(GROUP, '12'))).toBe(true)
+    })
+  })
+
+  describe('deleteGroup', () => {
+    it('recusa quem não é admin', async () => {
+      asMember(member())
+      expect(isError(await deleteGroup(GROUP))).toBe(true)
+      expect(prisma.$transaction).not.toHaveBeenCalled()
+    })
+
+    it('apaga tudo numa transação quando admin', async () => {
+      asMember(admin())
+      expect(await deleteGroup(GROUP)).toEqual({ success: true })
+      expect(prisma.$transaction).toHaveBeenCalled()
+      expect(prisma.expenseParticipant.deleteMany).toHaveBeenCalledWith({ where: { expense: { groupId: GROUP } } })
+      expect(destroySession).toHaveBeenCalledWith(GROUP)
+    })
+  })
+
+  describe('removeUser', () => {
+    beforeEach(() => {
+      vi.mocked(prisma.expense.count).mockResolvedValue(0)
+      vi.mocked(prisma.expenseParticipant.count).mockResolvedValue(0)
+    })
+
+    it('membro comum não remove outra pessoa', async () => {
+      asMember(member())
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ id: 'u2' }) as any)
+      expect(isError(await removeUser(GROUP, 'u2'))).toBe(true)
+      expect(prisma.user.delete).not.toHaveBeenCalled()
+    })
+
+    it('admin não remove usuário de outro grupo', async () => {
+      asMember(admin())
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ id: 'u2', groupId: OTHER_GROUP }) as any)
+      expect(isError(await removeUser(GROUP, 'u2'))).toBe(true)
+    })
+
+    it('não remove quem tem despesas vinculadas', async () => {
+      asMember(admin())
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member({ id: 'u2' }) as any)
+      vi.mocked(prisma.expense.count).mockResolvedValue(1)
+      expect(isError(await removeUser(GROUP, 'u2'))).toBe(true)
+    })
+
+    it('a pessoa pode sair sozinha e a sessão é encerrada', async () => {
+      asMember(member())
+      vi.mocked(prisma.user.findUnique).mockResolvedValue(member() as any)
+      expect(await removeUser(GROUP, 'u1')).toEqual({ success: true })
+      expect(destroySession).toHaveBeenCalledWith(GROUP)
+    })
+  })
+
+  describe('addExpense', () => {
+    it('exige sessão', async () => {
+      asMember(null)
+      expect(isError(await addExpense(GROUP, expenseForm()))).toBe(true)
+      expect(prisma.expense.create).not.toHaveBeenCalled()
+    })
+
+    it('usa quem está logado como pagador por padrão', async () => {
+      asMember(member())
+      expect(await addExpense(GROUP, expenseForm())).toEqual({ success: true })
+      expect(prisma.expense.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ paidById: 'u1', amount: 90, groupId: GROUP }),
       })
+    })
 
-      it('settleDebt: should create settlement expense', async () => {
-          vi.mocked(prisma.user.findUnique)
-            .mockResolvedValueOnce({ id: 'd1' } as any)
-            .mockResolvedValueOnce({ id: 'c1' } as any)
+    it('membro comum não lança despesa em nome de outra pessoa', async () => {
+      asMember(member())
+      expect(isError(await addExpense(GROUP, expenseForm({ paidBy: 'u2' })))).toBe(true)
+    })
 
-          await settleDebt('g1', 'd1', 'c1', 50)
-          
-          expect(prisma.expense.create).toHaveBeenCalledWith(expect.objectContaining({
-              data: expect.objectContaining({
-                  isSettlement: true,
-                  amount: 50
-              })
-          }))
+    it('admin pode lançar em nome de outro membro', async () => {
+      asMember(admin())
+      expect(await addExpense(GROUP, expenseForm({ paidBy: 'u2' }))).toEqual({ success: true })
+    })
+
+    it('recusa participante de fora do grupo', async () => {
+      asMember(member())
+      expect(isError(await addExpense(GROUP, expenseForm({ participants: ['u1', 'intruso'] })))).toBe(true)
+    })
+
+    it.each(['-10', '0', 'Infinity', 'abc', '99999999'])('recusa valor inválido %s', async amount => {
+      asMember(member())
+      expect(isError(await addExpense(GROUP, expenseForm({ amount })))).toBe(true)
+    })
+
+    it('recusa data inválida', async () => {
+      asMember(member())
+      expect(isError(await addExpense(GROUP, expenseForm({ date: '2026-02-30' })))).toBe(true)
+    })
+
+    it('grava a data ao meio-dia UTC', async () => {
+      asMember(member())
+      await addExpense(GROUP, expenseForm({ date: '2026-12-20' }))
+      const call = vi.mocked(prisma.expense.create).mock.calls[0][0] as any
+      expect(call.data.date.toISOString()).toBe('2026-12-20T12:00:00.000Z')
+    })
+  })
+
+  describe('removeExpense', () => {
+    it('recusa despesa de outro grupo', async () => {
+      asMember(admin())
+      vi.mocked(prisma.expense.findUnique).mockResolvedValue({ id: 'e1', groupId: OTHER_GROUP, paidById: 'admin' } as any)
+      expect(isError(await removeExpense(GROUP, 'e1'))).toBe(true)
+      expect(prisma.expense.delete).not.toHaveBeenCalled()
+    })
+
+    it('recusa quem não é dono nem admin', async () => {
+      asMember(member())
+      vi.mocked(prisma.expense.findUnique).mockResolvedValue({ id: 'e1', groupId: GROUP, paidById: 'u2' } as any)
+      expect(isError(await removeExpense(GROUP, 'e1'))).toBe(true)
+    })
+
+    it('dono remove a própria despesa', async () => {
+      asMember(member())
+      vi.mocked(prisma.expense.findUnique).mockResolvedValue({ id: 'e1', groupId: GROUP, paidById: 'u1' } as any)
+      expect(await removeExpense(GROUP, 'e1')).toEqual({ success: true })
+      expect(prisma.$transaction).toHaveBeenCalled()
+    })
+  })
+
+  describe('updateExpense', () => {
+    it('recusa despesa de outro grupo', async () => {
+      asMember(admin())
+      vi.mocked(prisma.expense.findUnique).mockResolvedValue({ id: 'e1', groupId: OTHER_GROUP, paidById: 'admin' } as any)
+      expect(isError(await updateExpense(GROUP, 'e1', expenseForm()))).toBe(true)
+      expect(prisma.expense.update).not.toHaveBeenCalled()
+    })
+
+    it('recusa quem não é dono nem admin', async () => {
+      asMember(member())
+      vi.mocked(prisma.expense.findUnique).mockResolvedValue({ id: 'e1', groupId: GROUP, paidById: 'u2' } as any)
+      expect(isError(await updateExpense(GROUP, 'e1', expenseForm()))).toBe(true)
+    })
+
+    it('dono atualiza a despesa', async () => {
+      asMember(member())
+      vi.mocked(prisma.expense.findUnique).mockResolvedValue({ id: 'e1', groupId: GROUP, paidById: 'u1' } as any)
+      expect(await updateExpense(GROUP, 'e1', expenseForm({ description: 'Nova' }))).toEqual({ success: true })
+      expect(prisma.expense.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 'e1' },
+        data: expect.objectContaining({ description: 'Nova' }),
+      }))
+    })
+  })
+
+  describe('toggleUserFinishedState', () => {
+    it('membro comum não altera o estado de outra pessoa', async () => {
+      asMember(member())
+      expect(isError(await toggleUserFinishedState(GROUP, 'u2'))).toBe(true)
+      expect(prisma.user.update).not.toHaveBeenCalled()
+    })
+
+    it('alterna o próprio estado', async () => {
+      asMember(member({ hasFinishedAdding: false }))
+      expect(await toggleUserFinishedState(GROUP, 'u1')).toEqual({ success: true })
+      expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 'u1' }, data: { hasFinishedAdding: true } })
+    })
+  })
+
+  describe('settleDebt', () => {
+    beforeEach(() => {
+      // u1 pagou 100 dividido com u2 -> u2 deve 50 para u1
+      vi.mocked(prisma.group.findUnique).mockResolvedValue({
+        id: GROUP,
+        users: [{ id: 'u1', name: 'Ana' }, { id: 'u2', name: 'Bia' }],
+        expenses: [{ amount: 100, paidById: 'u1', participants: [{ userId: 'u1' }, { userId: 'u2' }] }],
+      } as any)
+    })
+
+    it('terceiros não registram pagamento', async () => {
+      asMember(admin())
+      expect(isError(await settleDebt(GROUP, 'u2', 'u1', 50))).toBe(true)
+      expect(prisma.expense.create).not.toHaveBeenCalled()
+    })
+
+    it('recusa valor maior que a dívida calculada no servidor', async () => {
+      asMember(member({ id: 'u2' }))
+      expect(isError(await settleDebt(GROUP, 'u2', 'u1', 500))).toBe(true)
+    })
+
+    it('recusa dívida inexistente (direção invertida)', async () => {
+      asMember(member({ id: 'u1' }))
+      expect(isError(await settleDebt(GROUP, 'u1', 'u2', 50))).toBe(true)
+    })
+
+    it('registra o pagamento válido', async () => {
+      asMember(member({ id: 'u2' }))
+      expect(await settleDebt(GROUP, 'u2', 'u1', 50)).toEqual({ success: true })
+      expect(prisma.expense.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ amount: 50, paidById: 'u2', isSettlement: true }),
       })
-
-      it('deleteGroup: should delete everything if admin', async () => {
-          vi.mocked(prisma.user.findUnique).mockResolvedValue({ isAdmin: true } as any)
-          await deleteGroup('g1', 'admin')
-          expect(prisma.expense.deleteMany).toHaveBeenCalled()
-          expect(prisma.user.deleteMany).toHaveBeenCalled()
-          expect(prisma.group.delete).toHaveBeenCalled()
-      })
-
-      it('deleteGroup: should deny if not admin', async () => {
-        vi.mocked(prisma.user.findUnique).mockResolvedValue({ isAdmin: false } as any)
-        const result = await deleteGroup('g1', 'user')
-        expect(result).toHaveProperty('error')
     })
   })
 })

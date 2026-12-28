@@ -4,6 +4,9 @@ import './globals.css'
 
 const inter = Inter({ subsets: ['latin'] })
 
+// Renderização dinâmica em todas as páginas: necessária para o nonce da CSP (src/middleware.ts)
+export const dynamic = 'force-dynamic'
+
 export const metadata: Metadata = {
   title: 'Racha AI - Divisão de Despesas',
   description: 'Aplicação para dividir despesas automaticamente',
