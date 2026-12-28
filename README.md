@@ -18,7 +18,7 @@ graph TD
 
 ## 🚀 Funcionalidades
 
-- **Sem Login/Email:** Acesso via Link e PIN de 4 dígitos.
+- **Sem Login/Email:** Acesso via Link e PIN de 4 dígitos, com sessão em cookie HttpOnly assinado e bloqueio após 5 PINs errados.
 - **Divisão Justa:** Algoritmo inteligente que minimiza transações.
 - **Admin do Grupo:** Quem cria tem poderes de resetar senhas e remover usuários.
 - **Moeda BRL:** Formatação automática para Real.
@@ -26,7 +26,7 @@ graph TD
 
 ## 🛠️ Tecnologias
 
-- **Frontend:** Next.js 14 (App Router), React, Tailwind CSS.
+- **Frontend:** Next.js 15 (App Router), React 19, Tailwind CSS.
 - **Backend:** Next.js Server Actions.
 - **Database:** SQLite (Local) ou PostgreSQL (Supabase/Prod) com Prisma ORM.
 
@@ -39,25 +39,26 @@ graph TD
 
 2. Configuração do Banco de Dados (Escolha um):
 
-   **Opção A: SQLite (Recomendado para rodar localmente)**
-   
-   Certifique-se que seu `prisma/schema.prisma` está configurado assim:
-   ```prisma
-    // datasource db {
-    //   provider = "postgresql"
-    //   url      = env("DATABASE_URL")
-    // }
+   **Opção A: SQLite (recomendado para rodar localmente)**
 
-    datasource db {
-      provider = "sqlite"
-      url      = "file:./dev.db"
-    }
+   O `prisma/schema.prisma` fica sempre em `postgresql` (produção). Para rodar local, use:
+   ```bash
+   npm run dev:local
    ```
-   *Não é necessário configurar variáveis de ambiente complexas.*
+   Ele gera `prisma/dev/schema.prisma` (SQLite, ignorado pelo git) a partir do schema
+   principal, aplica em `prisma/dev.db`, gera o cliente e sobe o `next dev`.
+   Só o banco: `npm run db:local`. Não edite o `provider` do schema principal.
 
    **Opção B: PostgreSQL / Supabase**
-   
-   Configure o `prisma/schema.prisma` para usar o provider `postgresql` e defina a variável `DATABASE_URL` no seu arquivo `.env`.
+
+   Defina `POSTGRES_PRISMA_URL` e `POSTGRES_URL_NON_POOLING` no `.env` e use os passos 3 a 5 abaixo.
+
+   **Variáveis obrigatórias em produção** (veja `.env.example`):
+   - `SESSION_SECRET`: assina o cookie de sessão (mínimo 32 caracteres, `openssl rand -hex 32`).
+   - `CRON_SECRET`: protege `/api/cron`; a Vercel Cron envia `Authorization: Bearer <CRON_SECRET>`.
+
+   **Supabase:** a aplicação acessa o banco só pelo Prisma. Rode `prisma/sql/supabase-enable-rls.sql`
+   no SQL Editor para ligar RLS e fechar as tabelas para a Data API (anon key).
 
 3. Crie o Banco de Dados:
    ```bash

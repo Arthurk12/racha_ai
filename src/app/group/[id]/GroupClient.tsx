@@ -7,7 +7,7 @@ import ExpenseList from '@/components/ExpenseList'
 import ExpenseHistory from '@/components/ExpenseHistory'
 import BalanceSummary from '@/components/BalanceSummary'
 import CustomSelect from '@/components/CustomSelect'
-import { addUser, removeUser, addExpense, removeExpense, updateExpense, verifyUser, resetUserPin, updateUserPin, deleteGroup, toggleUserFinishedState, checkUpdates } from '@/app/actions'
+import { addUser, removeUser, addExpense, removeExpense, updateExpense, verifyUser, resetUserPin, updateUserPin, deleteGroup, toggleUserFinishedState, checkUpdates, logout } from '@/app/actions'
 import { useTransition } from 'react'
 import { useRouter, useSearchParams, usePathname } from 'next/navigation'
 import Image from 'next/image'
@@ -36,9 +36,12 @@ interface GroupClientProps {
   users: User[]
   expenses: Expense[]
   lastUpdated: number
+  currentUserId: string | null
 }
 
-export default function GroupClient({ groupId, groupName, users, expenses, lastUpdated }: GroupClientProps) {
+type ActionResponse = { success: true } | { error: string } | undefined
+
+export default function GroupClient({ groupId, groupName, users, expenses, lastUpdated, currentUserId: sessionUserId }: GroupClientProps) {
   const router = useRouter()
   const searchParams = useSearchParams()
   const pathname = usePathname()
@@ -48,7 +51,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
   let [isAddingExpense, startAddingExpense] = useTransition() // Separate transition for adding expense
   let [isRefreshing, startRefresh] = useTransition() // Separate transition for background refresh
 
-  const [currentUserId, setCurrentUserId] = useState<string | null>(null)
+  const [currentUserId, setCurrentUserId] = useState<string | null>(sessionUserId)
   const [showAuthModal, setShowAuthModal] = useState(false)
   const [pendingId, setPendingId] = useState<string | null>(null)
   
@@ -65,6 +68,16 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
       setConfirmConfig({ message, onConfirm })
   }
 
+  // Mostra erro da action; se a sessão caiu, recarrega para voltar à tela de entrada
+  const handleActionError = (result: ActionResponse) => {
+      if (result && 'error' in result) {
+          showToast(result.error, 'error')
+          router.refresh()
+          return true
+      }
+      return false
+  }
+
   // Auth state local to the modal
   const [authName, setAuthName] = useState('')
   const [authPin, setAuthPin] = useState('')
@@ -78,6 +91,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
   const [newPin, setNewPin] = useState('')
   const [prevExpenseCount, setPrevExpenseCount] = useState(expenses.length)
   const [showMobileMenu, setShowMobileMenu] = useState(false)
+  const [tempPinInfo, setTempPinInfo] = useState<{ name: string, pin: string } | null>(null)
 
   // Polling e Eventos para atualização automática
   useEffect(() => {
@@ -128,15 +142,12 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
 
   useEffect(() => {
     setInviteLink(window.location.href)
-    const storedUserId = localStorage.getItem(`racha_ai_user_${groupId}`)
-    if (storedUserId && users.find(u => u.id === storedUserId)) {
-      setCurrentUserId(storedUserId)
-      setShowAuthModal(false)
-    } else {
-      setShowAuthModal(true)
-    }
+    // Identidade agora vem do cookie de sessão; remove a chave antiga do localStorage
+    try { localStorage.removeItem(`racha_ai_user_${groupId}`) } catch {}
+    setCurrentUserId(sessionUserId)
+    setShowAuthModal(!sessionUserId)
     setIsCheckingAuth(false)
-  }, [groupId, users])
+  }, [groupId, sessionUserId])
 
   const currentUser = users.find(u => u.id === currentUserId)
   const isCurrentUserAdmin = currentUser?.isAdmin || false
@@ -157,14 +168,14 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
         }
 
         startTransition(async () => {
-            const isValid = await verifyUser(selectedExistingUserId, authPin)
-            if (isValid) {
-            localStorage.setItem(`racha_ai_user_${groupId}`, selectedExistingUserId)
+            const result = await verifyUser(groupId, selectedExistingUserId, authPin)
+            if ('success' in result) {
             setCurrentUserId(selectedExistingUserId)
             setShowAuthModal(false)
             setAuthPin('')
+            router.refresh()
             } else {
-            setAuthError('PIN incorreto')
+            setAuthError(result.error)
             }
         })
     } else {
@@ -183,14 +194,14 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
         formData.append('pin', authPin)
         
         startTransition(async () => {
-            const result: any = await addUser(groupId, formData)
-            if (result.error) {
+            const result = await addUser(groupId, formData)
+            if ('error' in result) {
             setAuthError(result.error)
-            } else if (result.user) {
-            localStorage.setItem(`racha_ai_user_${groupId}`, result.user.id)
+            } else {
             setCurrentUserId(result.user.id)
             setShowAuthModal(false)
             setAuthPin('')
+            router.refresh()
             }
         })
     }
@@ -222,11 +233,10 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
              setPendingId(`remove-user-${userId}`)
              
              startTransition(async () => {
-                const result: any = await removeUser(groupId, userId, currentUserId)
+                const result = await removeUser(groupId, userId)
                 
                 if (isRemovingSelf) {
-                    if (result && result.success) {
-                        localStorage.removeItem(`racha_ai_user_${groupId}`)
+                    if ('success' in result) {
                         // Don't set null immediately to avoid flashing the modal before redirect
                         // setCurrentUserId(null) 
                         
@@ -235,10 +245,10 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                         return // Stop further execution
                     } else {
                          // Failed to remove self
-                         showToast(result?.error || 'Erro ao sair do grupo', 'error')
+                         showToast(result.error || 'Erro ao sair do grupo', 'error')
                     }
-                } else if (result?.error) {
-                    showToast(result.error, 'error')
+                } else {
+                    handleActionError(result)
                 }
 
                 setPendingId(null)
@@ -250,19 +260,23 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
   const handleToggleFinished = (userId: string) => {
       setPendingId(`toggle-finished-${userId}`)
       startTransition(async () => {
-          await toggleUserFinishedState(groupId, userId)
+          const result = await toggleUserFinishedState(groupId, userId)
           setPendingId(null)
+          handleActionError(result)
       })
   }
 
   const handleResetPin = (targetUserId: string) => {
     if (currentUserId) {
-        requestConfirm('Resetar PIN para 0000?', () => {
+        const targetName = users.find(u => u.id === targetUserId)?.name || 'esta pessoa'
+        requestConfirm(`Gerar um PIN temporário para ${targetName}? Os aparelhos dela serão desconectados.`, () => {
              setPendingId(`reset-pin-${targetUserId}`)
              startTransition(async () => {
-                await resetUserPin(groupId, targetUserId, currentUserId)
-                showToast('PIN resetado para 0000', 'success')
+                const result = await resetUserPin(groupId, targetUserId)
                 setPendingId(null)
+                if (!handleActionError(result) && result && 'tempPin' in result) {
+                    setTempPinInfo({ name: targetName, pin: result.tempPin })
+                }
              })
         })
     }
@@ -276,14 +290,18 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
     formData.append('date', expense.date)
     expense.participants.forEach(p => formData.append('participants', p))
     
-    startAddingExpense(() => addExpense(groupId, formData))
+    startAddingExpense(async () => {
+        const result = await addExpense(groupId, formData)
+        handleActionError(result)
+    })
   }
 
   const handleRemoveExpense = (expenseId: string) => {
     setPendingId(`remove-expense-${expenseId}`)
     startTransition(async () => {
-        await removeExpense(groupId, expenseId)
+        const result = await removeExpense(groupId, expenseId)
         setPendingId(null)
+        handleActionError(result)
     })
   }
 
@@ -297,11 +315,9 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
         
         setPendingId(`update-expense-${expenseId}`)
         startTransition(async () => {
-            const result: any = await updateExpense(groupId, expenseId, formData, currentUserId)
+            const result = await updateExpense(groupId, expenseId, formData)
             setPendingId(null)
-            if (result.error) {
-                showToast(result.error, 'error')
-            } else {
+            if (!handleActionError(result)) {
                 showToast('Despesa atualizada', 'success')
             }
         })
@@ -315,7 +331,8 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
     }
     if (currentUserId) {
         startTransition(async () => {
-            await updateUserPin(groupId, currentUserId, newPin)
+            const result = await updateUserPin(groupId, newPin)
+            if (handleActionError(result)) return
             setShowPinModal(false)
             setNewPin('')
             showToast('PIN alterado com sucesso!', 'success')
@@ -418,7 +435,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                              <input
                                 type="password"
                                 placeholder="Seu PIN (4 dígitos)"
-                                maxLength={4}
+                                maxLength={4} inputMode="numeric" pattern="[0-9]*"
                                 value={authPin}
                                 onChange={(e) => setAuthPin(e.target.value)}
                                 disabled={!selectedExistingUserId && users.length > 0}
@@ -451,6 +468,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                    <input
                                 type="text"
                                 placeholder="Seu Nome"
+                                maxLength={40}
                                 value={authName}
                                 onChange={(e) => setAuthName(e.target.value)}
                                 className="w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded mb-3 text-white outline-none focus:ring-1 focus:ring-green-400 placeholder-slate-600"
@@ -459,7 +477,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                              <input
                                 type="password"
                                 placeholder="Crie um PIN (4 dígitos)"
-                                maxLength={4}
+                                maxLength={4} inputMode="numeric" pattern="[0-9]*"
                                 value={authPin}
                                 onChange={(e) => setAuthPin(e.target.value)}
                                 className="w-full px-3 py-2 bg-slate-900 border border-slate-600 rounded text-white outline-none focus:ring-1 focus:ring-green-400 placeholder-slate-600 tracking-widest text-center"
@@ -498,8 +516,8 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                  </div>
                  <h3 className="text-white font-bold text-lg mb-2">Troque sua Senha</h3>
                  <p className="text-slate-300 text-sm mb-4 leading-relaxed">
-                    Sua conta está usando o PIN padrão <span className="font-mono text-amber-400 bg-amber-900/30 px-1.5 py-0.5 rounded border border-amber-500/30">0000</span>. 
-                    Por segurança, defina uma nova senha agora mesmo.
+                    Você entrou com um <span className="text-amber-400 font-semibold">PIN temporário</span> (ou o antigo PIN padrão). 
+                    Por segurança, defina um PIN novo agora mesmo.
                  </p>
                  <div className="text-xs text-slate-500 bg-slate-900/50 p-2 rounded border border-slate-700/50">
                     Clique em <span className="text-amber-400 font-semibold">🔑 Alterar PIN</span> no topo direito da tela.
@@ -515,7 +533,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                 <h3 className="text-xl font-bold mb-4 text-white">Trocar meu PIN</h3>
                 <input
                     type="password"
-                    maxLength={4}
+                    maxLength={4} inputMode="numeric" pattern="[0-9]*"
                     placeholder="Novo PIN (4 dígitos)"
                     value={newPin}
                     onChange={(e) => setNewPin(e.target.value)}
@@ -577,9 +595,11 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                     </button>
                     <button 
                         onClick={() => {
-                            localStorage.removeItem(`racha_ai_user_${groupId}`)
-                            setCurrentUserId(null)
-                            router.push('/')
+                            startTransition(async () => {
+                                await logout(groupId)
+                                setCurrentUserId(null)
+                                router.push('/')
+                            })
                         }}
                         className="text-sm bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1 rounded border border-slate-600 transition-colors"
                         title="Desconectar deste dispositivo (Logout)"
@@ -641,9 +661,11 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                                 </button>
                                 <button 
                                     onClick={() => {
-                                        localStorage.removeItem(`racha_ai_user_${groupId}`)
-                                        setCurrentUserId(null)
-                                        router.push('/')
+                                        startTransition(async () => {
+                                            await logout(groupId)
+                                            setCurrentUserId(null)
+                                            router.push('/')
+                                        })
                                     }}
                                     className="px-4 py-3 text-left hover:bg-slate-700 text-slate-300 flex items-center gap-3 transition-colors border-b border-slate-700/50"
                                 >
@@ -716,7 +738,7 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
         <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
           <div className="contents md:flex md:flex-col md:gap-6">
             <div className="order-1">
-              <BalanceSummary users={users} expenses={expenses} currentUserId={currentUserId} onConfirm={requestConfirm} />
+              <BalanceSummary users={users} expenses={expenses} currentUserId={currentUserId} onConfirm={requestConfirm} onShowToast={showToast} />
             </div>
             
             <div className="order-3">
@@ -769,8 +791,8 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
                    requestConfirm('Tem certeza? Isso apagará o grupo e todas as despesas permanentemente.', () => {
                       if (currentUserId) {
                        startTransition(async () => {
-                         const res = await deleteGroup(groupId, currentUserId)
-                         if (res && res.success) {
+                         const res = await deleteGroup(groupId)
+                         if ('success' in res) {
                            router.push('/?groupClosed=true')
                          } else {
                            showToast('Erro ao excluir grupo.', 'error')
@@ -830,6 +852,26 @@ export default function GroupClient({ groupId, groupName, users, expenses, lastU
             {notification.type === 'error' && <span>❌</span>}
             {notification.type === 'info' && <span>ℹ️</span>}
             <span className="font-medium text-sm">{notification.message}</span>
+        </div>
+      )}
+
+      {/* PIN temporário gerado pelo admin */}
+      {tempPinInfo && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[60] flex items-center justify-center p-4 animate-in fade-in duration-200">
+            <div role="dialog" aria-modal="true" aria-labelledby="temp-pin-title" className="bg-slate-800 border border-amber-500/50 rounded-xl shadow-2xl max-w-sm w-full p-6 text-center animate-in zoom-in-95 duration-200">
+                <h3 id="temp-pin-title" className="text-xl font-bold text-white mb-2">PIN temporário</h3>
+                <p className="text-slate-300 mb-4 text-sm">
+                    Passe este PIN para <span className="font-semibold text-slate-100">{tempPinInfo.name}</span> por um canal privado. Ele será pedido para trocar ao entrar.
+                </p>
+                <p className="font-mono text-4xl tracking-[0.5em] text-amber-400 bg-slate-900 border border-amber-500/30 rounded-lg py-3 mb-6 select-all">{tempPinInfo.pin}</p>
+                <button
+                    onClick={() => setTempPinInfo(null)}
+                    autoFocus
+                    className="w-full px-4 py-2 bg-green-600 hover:bg-green-500 text-white font-bold rounded transition-colors"
+                >
+                    Entendi
+                </button>
+            </div>
         </div>
       )}
 
