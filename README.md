@@ -4,6 +4,12 @@
 
 Aplicação web fullstack para divisão de despesas entre amigos, focada em simplicidade e privacidade.
 
+## 💡 Motivação
+
+> A ideia nasceu numa viagem pra praia com a galera. A gente estava lançando todas as despesas no Splitwise, aquele app de dividir contas, até que, depois de um certo número de lançamentos, ele travou: pra continuar, só virando premium. Kkkkkkkkkk.
+>
+> Fiquei tão puto que resolvi usar IA pra criar o meu. Assim nasceu o Racha AI.
+
 ## 📊 Fluxo de Funcionamento
 
 ```mermaid
